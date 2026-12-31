@@ -25,7 +25,7 @@ jobs:
         version:
           - '1.10'
           - '1.6'
-          - 'pre'
+          - '1'
         os:
           - ubuntu-latest
         arch:
@@ -39,3 +39,7 @@ jobs:
       - uses: julia-actions/cache@v2
       - uses: julia-actions/julia-buildpkg@v1
       - uses: julia-actions/julia-runtest@v1
+      - name: Test Flux integration
+        if: matrix.version == '1' || matrix.version == '1.6'
+        run: |
+          julia -e 'using Pkg; Pkg.activate(temp=true); Pkg.develop(path="."); Pkg.add("Flux"); include("test/neural.jl")'

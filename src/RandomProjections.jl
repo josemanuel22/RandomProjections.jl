@@ -1,175 +1,166 @@
 module RandomProjections
 
-export RandomProjection, apply_defining_function, get_powers, homopoly, linear_projection, poly_projection, circular_projection, random_slice, get_slice, max_rand_proj, max_rand_proj_with_nn
-
-using Flux
 using Random
 using LinearAlgebra
 
+export RandomProjection, random_slice, get_slice, apply_defining_function,
+       linear_projection, circular_projection, poly_projection, get_powers,
+       homopoly, max_rand_proj, max_rand_proj_with_nn
+
+"""
+    RandomProjection(ftype="linear", nofprojections=10, degree=2, radius=2.0)
+
+Configure linear, homogeneous polynomial ("poly") or circular slices.
+The floating-point type of the radius determines the sampling precision.
+The optional theta field is reserved for user-managed directions.
+"""
 mutable struct RandomProjection{T<:AbstractFloat}
     ftype::String
     nofprojections::Int
     degree::Int
     radius::T
-    theta::Union{Nothing, Array{T, 2}}  # For max-RandomProjection, allows any AbstractFloat type
+    theta::Union{Nothing,Matrix{T}}
 
-    function RandomProjection(ftype::String="linear", nofprojections::Int=10, degree::Int=2, radius::T=2.0) where T<:AbstractFloat
-        return new{T}(ftype, nofprojections, degree, radius, nothing)
+    function RandomProjection(ftype::String="linear", nofprojections::Int=10,
+                              degree::Int=2, radius::Real=2.0)
+        ftype in ("linear", "poly", "circular") || throw(ArgumentError("unknown projection: $ftype"))
+        nofprojections > 0 || throw(ArgumentError("expected at least one projection"))
+        degree >= 0 || throw(ArgumentError("degree must be nonnegative"))
+        r = float(radius)
+        isfinite(r) && r >= 0 || throw(ArgumentError("radius must be finite and nonnegative"))
+        new{typeof(r)}(ftype, nofprojections, degree, r, nothing)
     end
 end
 
-function get_slice(rand_proj::RandomProjection, X::Array{T,2}, theta::Array{T,2}) where T <: AbstractFloat
-    """
-    Slices samples from distribution X~P_X based on ftype.
-    Inputs:
-        X: Nxd matrix of N data samples
-        theta: parameters of g (e.g., a d vector in the linear case)
-    """
-    if rand_proj.ftype == "linear"
-        return linear_projection(X, theta)
-    elseif rand_proj.ftype == "poly"
-        return poly_projection(rand_proj, X, theta)
-    elseif rand_proj.ftype == "circular"
-        return circular_projection(X, theta)
-    else
-        error("Defining function not implemented")
-    end
+"""Count degree-k monomials in d variables without enumerating them."""
+function homopoly(d::Int, k::Int)
+    d > 0 || throw(ArgumentError("dimension must be positive"))
+    k >= 0 || throw(ArgumentError("degree must be nonnegative"))
+    return binomial(Base.Checked.checked_add(d - 1, k), k)
 end
 
-function random_slice(rand_proj::RandomProjection, dim::Int)
-    if rand_proj.ftype == "linear"
-        theta = randn(rand_proj.nofprojections, dim)
-        theta = hcat([th / norm(th) for th in eachcol(theta)]...)  # Normalize columns to unit length
-    elseif rand_proj.ftype == "poly"
-        dpoly = homopoly(dim, rand_proj.degree)
-        theta = randn(rand_proj.nofprojections, dpoly)
-        theta = hcat([th / norm(th) for th in eachcol(theta)]...)  # Normalize columns to unit length
-    elseif rand_proj.ftype == "circular"
-        theta = randn(rand_proj.nofprojections, dim)
-        theta = hcat([rand_proj.radius * th / norm(th) for th in eachcol(theta)]...)  # Normalize columns to radius
-    else
-        error("Unsupported ftype")
+"""List homogeneous exponents in lexicographic order, e.g. get_powers(2, 1) == [(0, 1), (1, 0)]."""
+function get_powers(d::Int, k::Int)
+    count = homopoly(d, k)
+    result = Vector{NTuple{d,Int}}(undef, count)
+    powers = zeros(Int, d)
+    _fill_powers!(result, powers, 1, k, 1)
+    return result
+end
+
+function _fill_powers!(result, powers, i, remaining, index)
+    if i == length(powers)
+        powers[i] = remaining
+        result[index] = Tuple(powers)
+        return index + 1
+    end
+    for exponent in 0:remaining
+        powers[i] = exponent
+        index = _fill_powers!(result, powers, i + 1, remaining - exponent, index)
+    end
+    return index
+end
+
+"""
+    random_slice([rng], rp, d)
+
+Draw one independent Gaussian direction per row and normalize it to unit
+length. Circular centers instead have norm rp.radius. Pass an RNG to replay draws.
+"""
+function random_slice(rng::AbstractRNG, rp::RandomProjection{T}, d::Int) where T
+    d > 0 || throw(ArgumentError("dimension must be positive"))
+    width = rp.ftype == "poly" ? homopoly(d, rp.degree) : d
+    theta = randn(rng, T, rp.nofprojections, width)
+    scale = rp.ftype == "circular" ? rp.radius : one(T)
+    for row in eachrow(theta)
+        normalize!(row)
+        row .*= scale
     end
     return theta
 end
 
-function linear_projection(X::Array{T,2}, theta::Array{T,2}) where T <: AbstractFloat
-    if size(theta, 1) == 1  # If theta is a single row vector
-        return X * theta'  # Transpose theta to perform matrix multiplication
-    else
-        return X * theta'  # Transpose theta for general case
-    end
-end
+random_slice(rp::RandomProjection, d::Int) = random_slice(Random.default_rng(), rp, d)
 
+"""Project N row samples onto L row directions, returning an N × L matrix."""
+linear_projection(X::AbstractMatrix{<:Real}, theta::AbstractMatrix{<:Real}) = X * transpose(theta)
 
-function poly_projection(rand_proj::RandomProjection, X::Array{T,2}, theta::Array{T,2}) where T <: AbstractFloat
-    """
-    The polynomial defining function for generalized Radon transform
-    Inputs
-    X:  Nxd matrix of N data samples
-    theta: Lxd vector that parameterizes L projections
-    degree: degree of the polynomial
-    """
-    N, d = size(X)
-    @assert size(theta, 2) == homopoly(d, rand_proj.degree)
-    powers = get_powers(d, rand_proj.degree)
-    HX = ones(T, N, length(powers))
-
-    for k in 1:length(powers)
-        for i in 1:d
-            HX[:, k] .= HX[:, k] .* X[:, i] .^ powers[k][i]
+"""Evaluate homogeneous polynomials with one coefficient row per slice, in get_powers order."""
+function poly_projection(rp::RandomProjection, X::AbstractMatrix{<:Real}, theta::AbstractMatrix{<:Real})
+    n, d = size(X)
+    width = homopoly(d, rp.degree)
+    size(theta, 2) == width || throw(DimensionMismatch("expected $width coefficients per row"))
+    T = float(promote_type(eltype(X), eltype(theta)))
+    features = ones(T, n, width)
+    for (j, powers) in enumerate(get_powers(d, rp.degree))
+        for (i, exponent) in enumerate(powers)
+            iszero(exponent) && continue
+            @views features[:, j] .*= T.(X[:, i]) .^ exponent
         end
     end
-
-    if size(theta, 1) == 1
-        return HX * theta'
-    else
-        return HX * theta
-    end
+    return linear_projection(features, theta)
 end
 
-function circular_projection(X::Array{T,2}, theta::Array{T,2}) where T <: AbstractFloat
-    """
-    The circular defining function for generalized Radon transform.
-    Inputs:
-        X: Nxd matrix of N data samples
-        theta: Lxd vector that parameterizes L projections
-    """
-    if size(theta, 1) == 1  # If theta is a single row vector
-        return sqrt.(sum((X .- theta[1, :]) .^ 2, dims=2))  # Returns a column vector
-    else
-        return hcat([sqrt.(sum((X .- th') .^ 2, dims=2)) for th in eachrow(theta)]...)  # Stack each projection
-    end
-end
-
-function get_powers(dim::Int, degree::Int)
-    """
-    Generates the powers of a homogeneous polynomial.
-
-    Example:
-    get_powers(2, 3) -> [(0, 3), (1, 2), (2, 1), (3, 0)]
-    get_powers(3, 2) -> [(0, 0, 2), (0, 1, 1), (0, 2, 0), (1, 0, 1), (1, 1, 0), (2, 0, 0)]
-    """
-    if dim == 1
-        return [(degree,)]
-    else
-        result = []
-        for value in 0:degree
-            for permutation in get_powers(dim - 1, degree - value)
-                push!(result, tuple(value, permutation...))  # Concatenating the current value with the permutation
-            end
+"""Return Euclidean distances from every sample row to every center row."""
+function circular_projection(X::AbstractMatrix{<:Real}, theta::AbstractMatrix{<:Real})
+    size(X, 2) == size(theta, 2) || throw(DimensionMismatch("center width must match sample width"))
+    T = float(promote_type(eltype(X), eltype(theta)))
+    distances = Matrix{T}(undef, size(X, 1), size(theta, 1))
+    for (j, center) in enumerate(eachrow(theta)), (i, x) in enumerate(eachrow(X))
+        s = zero(T)
+        for k in eachindex(x, center)
+            s += abs2(T(x[k]) - T(center[k]))
         end
-        return result
+        distances[i, j] = sqrt(s)
     end
+    return distances
 end
 
-function homopoly(dim::Int, degree::Int)
-    """
-    Calculates the number of elements in a homogeneous polynomial.
-    """
-    return length(get_powers(dim, degree))
+"""Apply a supplied bank of directions or centers to the rows of X."""
+function get_slice(rp::RandomProjection, X::AbstractMatrix, theta::AbstractMatrix)
+    rp.ftype == "linear" && return linear_projection(X, theta)
+    rp.ftype == "poly" && return poly_projection(rp, X, theta)
+    rp.ftype == "circular" && return circular_projection(X, theta)
+    throw(ArgumentError("unknown projection: $(rp.ftype)"))
 end
 
-function max_rand_proj_with_nn(
-    model,
-    X::Array{T, 2},
-    Y::Array{T, 2},
-    loss_f,
-    iterations::Int=50,
-    lr::Float64=1e-4
-) where T <: AbstractFloat
-    """
-    Maximizes loss between distributions X and Y by optimizing model parameters.
-    Arguments:
-        model: Neural network model to project X and Y before computing loss
-        X: N x d matrix
-        Y: N x d matrix
-        iterations: number of gradient ascent steps
-        lr: learning rate
-    """
-    N, dn = size(X)
-    M, dm = size(Y)
-    @assert dn == dm && N == M  # Ensure X and Y have compatible dimensions
+"""Alias for get_slice(rp, X, theta)."""
+const apply_defining_function = get_slice
 
-    # Optimizer setup with Flux's ADAM
-    optimizer = Flux.ADAM(lr)
+"""
+    max_rand_proj(rp, X, Y, score; rng=Random.default_rng(), theta=...)
 
-    # Training loop
-    total_loss = zeros(Float64, iterations)
-    for i in 1:iterations
-        # Compute loss and gradient with `withgradient`
-        loss, back = Flux.withgradient(() -> begin
-                X_proj = model(X)  # Project X using the neural network
-                Y_proj = model(Y)  # Project Y using the neural network
-                -loss_f(X_proj, Y_proj)  # Compute negative GSW loss for maximization
-            end, Flux.params(model))
-
-        total_loss[i] = -loss  # Store positive GSW for monitoring
-
-        # Update model parameters using Flux's optimizer
-        Flux.Optimise.update!(optimizer, Flux.params(model), back)
+Maximize a finite real score over a shared bank of slices. The score receives
+two column views as vectors. Return the best value, row index and a one-row
+matrix for reuse. Ties select the first row. No parameters are mutated.
+"""
+function max_rand_proj(rp::RandomProjection, X::AbstractMatrix, Y::AbstractMatrix, score;
+                       rng=Random.default_rng(), theta=random_slice(rng, rp, size(X, 2)))
+    size(X, 2) == size(Y, 2) || throw(DimensionMismatch("sample widths must match"))
+    size(theta, 1) > 0 || throw(ArgumentError("empty projection bank"))
+    A, B = get_slice(rp, X, theta), get_slice(rp, Y, theta)
+    values = map(eachcol(A), eachcol(B)) do x, y
+        value = score(x, y)
+        value isa Real && isfinite(value) || throw(ArgumentError("expected a finite real score"))
+        value
     end
-    return total_loss
+    value, index = findmax(values)
+    return (value=value, index=index, theta=theta[index:index, :])
+end
+
+"""
+    max_rand_proj_with_nn(model, X, Y, score, iterations=50, lr=1e-4)
+
+Load Flux first. Ascend a differentiable scalar score with Adam, updating
+model in place. Inputs here use Flux convention (features × samples).
+Return the score before each update. Use a bounded objective or constrain
+the model to prevent unbounded scaling.
+"""
+function max_rand_proj_with_nn end
+
+# Julia before 1.9 treats Flux as a regular dependency.
+if !isdefined(Base, :get_extension)
+    import Flux
+    include("neural.jl")
 end
 
 end
